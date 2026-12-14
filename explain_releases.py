@@ -69,20 +69,42 @@ def extract_full_text(msg):
     return "\n".join(parts).strip()
 
 
-def generate_chinese_explanation(raw_text):
-    prompt = (
-        "你是一位资深 AI 与开源技术顾问。以下是某官方频道发布的最新更新或公告原文，"
-        "请用精炼、通俗、条理清晰的中文进行核心解读（总字数控制在 220 字以内，不要开场白）：\n"
-        "1. **核心更新**：一句话点明发布了什么新版本/新功能/重要变动；\n"
-        "2. **技术亮点与影响**：列出 2~3 个最值得关注的技术细节或对开发者的实际价值。\n\n"
-        f"公告原文：\n{raw_text[:3000]}"
-    )
+def fetch_reply_chain_context(msg, max_depth=2):
+    """向上回溯最多 max_depth 层被引用回复的消息，拼接完整上下文。"""
+    chain = []
+    curr = msg
+    for _ in range(max_depth):
+        if curr.get("type") != 19:
+            break
+        ref = curr.get("message_reference") or {}
+        ref_msg_id = ref.get("message_id")
+        ref_channel_id = ref.get("channel_id") or CHANNEL_ID
+        if not ref_msg_id or ref_channel_id != CHANNEL_ID:
+            break
+        try:
+            parent_msg = discord_request(
+                f"/channels/{ref_channel_id}/messages/{ref_msg_id}"
+            )
+            parent_text = extract_full_text(parent_msg)
+            if parent_text:
+                author_name = (parent_msg.get("author") or {}).get("username", "未知")
+                chain.append(f"[{author_name}]: {parent_text[:1500]}")
+            curr = parent_msg
+            time.sleep(0.5)
+        except Exception as e:
+            print(f"回溯引用消息 {ref_msg_id} 失败: {e}")
+            break
+    chain.reverse()
+    return "\n---\n".join(chain)
+
+
+def call_deepseek(prompt, max_tokens=500):
     body = json.dumps(
         {
             "model": "deepseek-chat",
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.3,
-            "max_tokens": 450,
+            "max_tokens": max_tokens,
         }
     ).encode("utf-8")
 
@@ -101,12 +123,33 @@ def generate_chinese_explanation(raw_text):
         return res_data["choices"][0]["message"]["content"].strip()
 
 
+def explain_announcement(raw_text):
+    prompt = (
+        "你是一位资深 AI 与开源技术顾问。以下是某官方频道发布的最新更新或公告原文，"
+        "请用精炼、通俗、条理清晰的中文进行核心解读（总字数控制在 220 字以内，不要开场白）：\n"
+        "1. **核心更新**：一句话点明发布了什么新版本/新功能/重要变动；\n"
+        "2. **技术亮点与影响**：列出 2~3 个最值得关注的技术细节或对开发者的实际价值。\n\n"
+        f"公告原文：\n{raw_text[:3000]}"
+    )
+    return call_deepseek(prompt, max_tokens=450)
+
+
+def answer_followup_question(context_chain, question):
+    prompt = (
+        "你是一位资深 AI 与开源技术顾问。用户正在针对频道中的一条官方动态/技术解读进行追问。"
+        "请结合下方的历史上下文，用专业、准确、直击要点的中文回答用户的问题（控制在 300 字以内，不要废话）：\n\n"
+        f"【历史上下文】\n{context_chain}\n\n"
+        f"【用户追问】\n{question[:1000]}"
+    )
+    return call_deepseek(prompt, max_tokens=600)
+
+
 def main():
     seen = load_seen()
     me = discord_request("/users/@me")
     bot_id = me.get("id")
 
-    messages = discord_request(f"/channels/{CHANNEL_ID}/messages?limit=15")
+    messages = discord_request(f"/channels/{CHANNEL_ID}/messages?limit=20")
     messages.reverse()
 
     updated = False
@@ -115,7 +158,7 @@ def main():
         if not msg_id or msg_id in seen:
             continue
 
-        # 仅处理普通/跨服公告消息(0)与回复消息(19)，跳过关注频道提示等系统消息(如 type=12)
+        # 跳过非普通/非回复的系统消息（例如 type=12 频道关注提示）
         if msg.get("type", 0) not in (0, 19):
             print(f"跳过系统消息 ID: {msg_id} (type={msg.get('type')})")
             seen[msg_id] = None
@@ -129,26 +172,57 @@ def main():
             continue
 
         raw_text = extract_full_text(msg)
-        if len(raw_text) < 15:
-            seen[msg_id] = None
-            updated = True
-            continue
+        ref = msg.get("message_reference") or {}
+        # 仅 type=19 且为频道内人类回复才视为追问（避免把带跨服 message_reference 的转发公告误判为追问）
+        is_reply = (
+            msg.get("type") == 19
+            and not author.get("bot")
+            and not msg.get("webhook_id")
+            and bool(ref.get("message_id"))
+        )
+        is_webhook_announcement = msg.get("type") == 0 and bool(msg.get("webhook_id"))
 
         try:
-            explanation = generate_chinese_explanation(raw_text)
-            reply_content = f"📖 **官方动态中文解读**\n{explanation}"[:1900]
-            discord_request(
-                f"/channels/{CHANNEL_ID}/messages",
-                method="POST",
-                payload={
-                    "content": reply_content,
-                    "message_reference": {"message_id": msg_id},
-                },
-            )
-            print(f"已解读并回复消息 ID: {msg_id}")
-            seen[msg_id] = None
-            updated = True
-            time.sleep(1.5)
+            if is_reply and len(raw_text) >= 2:
+                # 模式 A：用户点击 Reply 进行上下文追问
+                context_chain = fetch_reply_chain_context(msg, max_depth=2)
+                answer = answer_followup_question(context_chain, raw_text)
+                reply_content = f"💡 **追问解答**\n{answer}"[:1900]
+                discord_request(
+                    f"/channels/{CHANNEL_ID}/messages",
+                    method="POST",
+                    payload={
+                        "content": reply_content,
+                        "message_reference": {"message_id": msg_id},
+                    },
+                )
+                print(f"已回答追问消息 ID: {msg_id}")
+                seen[msg_id] = None
+                updated = True
+                time.sleep(1.5)
+
+            elif is_webhook_announcement and len(raw_text) >= 15:
+                # 模式 B：跨服转发或 Webhook 推送的新官方公告
+                explanation = explain_announcement(raw_text)
+                reply_content = f"📖 **官方动态中文解读**\n{explanation}"[:1900]
+                discord_request(
+                    f"/channels/{CHANNEL_ID}/messages",
+                    method="POST",
+                    payload={
+                        "content": reply_content,
+                        "message_reference": {"message_id": msg_id},
+                    },
+                )
+                print(f"已解读官方公告 ID: {msg_id}")
+                seen[msg_id] = None
+                updated = True
+                time.sleep(1.5)
+
+            else:
+                # 普通未引用人类发言或过短消息，标记已读跳过，避免误触发
+                seen[msg_id] = None
+                updated = True
+
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             print(f"处理消息 {msg_id} 失败: HTTP {e.code} {err_body}")
@@ -158,7 +232,7 @@ def main():
     if updated:
         save_seen(seen)
     else:
-        print("暂无新的官方公告需要解读。")
+        print("暂无新的官方公告或追问需要处理。")
 
 
 if __name__ == "__main__":

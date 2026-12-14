@@ -2,7 +2,7 @@ name: Explain Official Discord Releases
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions:
