@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 
 BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"].strip()
@@ -114,6 +115,13 @@ def main():
         if not msg_id or msg_id in seen:
             continue
 
+        # 仅处理普通/跨服公告消息(0)与回复消息(19)，跳过关注频道提示等系统消息(如 type=12)
+        if msg.get("type", 0) not in (0, 19):
+            print(f"跳过系统消息 ID: {msg_id} (type={msg.get('type')})")
+            seen[msg_id] = None
+            updated = True
+            continue
+
         author = msg.get("author") or {}
         if author.get("id") == bot_id:
             seen[msg_id] = None
@@ -141,6 +149,9 @@ def main():
             seen[msg_id] = None
             updated = True
             time.sleep(1.5)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            print(f"处理消息 {msg_id} 失败: HTTP {e.code} {err_body}")
         except Exception as e:
             print(f"处理消息 {msg_id} 失败: {e}")
 
